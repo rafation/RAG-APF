@@ -1,5 +1,5 @@
 import express from "express";
-import OpenAI from "openai";
+import Anthropic from "@anthropic-ai/sdk";
 import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
@@ -7,183 +7,236 @@ import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 
 dotenv.config();
 
+import { parseCommand } from "./skills/parse-command.js";
+import { getAvailableSkills, loadSkill } from "./skills/load-skill.js";
+import { buildPrompt } from "./skills/build-prompt.js";
+
 const app = express();
 app.use(express.json());
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
+const anthropic = new Anthropic({
+  apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-if (!process.env.OPENAI_API_KEY) {
-  throw new Error("OPENAI_API_KEY não definida");
+if (!process.env.ANTHROPIC_API_KEY) {
+  throw new Error("ANTHROPIC_API_KEY não definida");
 }
 
 const DOCS_PATH = "C:\\Users\\rafa_\\Desktop\\RAG\\docs";
 
-type DocChunk = {
+type DocumentChunk = {
   content: string;
   embedding: number[];
   source: string;
 };
 
-function cosine(a: number[], b: number[]): number {
-  if (!a?.length || !b?.length) return 0;
-  if (a.length !== b.length) return 0;
+function generateSimpleEmbedding(text: string): number[] {
+  const embeddingVector = new Array(300).fill(0);
 
-  let dot = 0;
-  let magA = 0;
-  let magB = 0;
+  const words = text.toLowerCase().split(/\W+/);
 
-  for (let i = 0; i < a.length; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
-
-    dot += av * bv;
-    magA += av * av;
-    magB += bv * bv;
+  for (const word of words) {
+    let hashAccumulator = 0;
+    for (let charIndex = 0; charIndex < word.length; charIndex++) {
+      hashAccumulator =
+        (hashAccumulator * 31 + word.charCodeAt(charIndex)) % 300;
+    }
+    embeddingVector[hashAccumulator] += 1;
   }
 
-  if (magA === 0 || magB === 0) return 0;
-
-  return dot / (Math.sqrt(magA) * Math.sqrt(magB));
+  return embeddingVector;
 }
 
-async function extractPdf(buffer: Buffer): Promise<string> {
-  const data = new Uint8Array(buffer);
-  const pdf = await pdfjs.getDocument({ data }).promise;
+function calculateCosineSimilarity(
+  vectorA: number[],
+  vectorB: number[],
+): number {
+  if (!vectorA?.length || !vectorB?.length) return 0;
+  if (vectorA.length !== vectorB.length) return 0;
 
-  let text = "";
+  let dotProduct = 0;
+  let magnitudeA = 0;
+  let magnitudeB = 0;
 
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const content = await page.getTextContent();
-    text += content.items.map((it: any) => it.str).join(" ") + "\n";
+  for (let index = 0; index < vectorA.length; index++) {
+    const valueA = vectorA[index] ?? 0;
+    const valueB = vectorB[index] ?? 0;
+
+    dotProduct += valueA * valueB;
+    magnitudeA += valueA * valueA;
+    magnitudeB += valueB * valueB;
   }
 
-  return text.replace(/\s+/g, " ").trim();
+  if (magnitudeA === 0 || magnitudeB === 0) return 0;
+
+  return dotProduct / (Math.sqrt(magnitudeA) * Math.sqrt(magnitudeB));
 }
 
-function chunk(text: string): string[] {
-  const words = text.split(" ");
-  const chunks: string[] = [];
+async function extractPdfText(pdfBuffer: Buffer): Promise<string> {
+  const pdfData = new Uint8Array(pdfBuffer);
+  const pdfDocument = await pdfjs.getDocument({ data: pdfData }).promise;
 
-  const size = 200;
-  const overlap = 40;
+  let extractedText = "";
 
-  for (let i = 0; i < words.length; i += size - overlap) {
-    const part = words.slice(i, i + size).join(" ");
-    if (part.length > 50) chunks.push(part);
+  for (let pageIndex = 1; pageIndex <= pdfDocument.numPages; pageIndex++) {
+    const page = await pdfDocument.getPage(pageIndex);
+    const textContent = await page.getTextContent();
+
+    extractedText +=
+      textContent.items.map((item: any) => item.str).join(" ") + "\n";
   }
 
-  return chunks;
+  return extractedText.replace(/\s+/g, " ").trim();
 }
 
-let db: DocChunk[] = [];
+function splitTextIntoChunks(fullText: string): string[] {
+  const words = fullText.split(" ");
+  const textChunks: string[] = [];
 
-async function buildDB() {
-  const files = fs.readdirSync(DOCS_PATH).filter((f) => f.endsWith(".pdf"));
+  const chunkSize = 200;
+  const overlapSize = 40;
 
-  for (const file of files) {
-    const buffer = fs.readFileSync(path.join(DOCS_PATH, file));
-    const text = await extractPdf(buffer);
-    const chunks = chunk(text);
+  for (
+    let wordIndex = 0;
+    wordIndex < words.length;
+    wordIndex += chunkSize - overlapSize
+  ) {
+    const chunkText = words.slice(wordIndex, wordIndex + chunkSize).join(" ");
+    if (chunkText.length > 50) textChunks.push(chunkText);
+  }
 
-    const emb = await openai.embeddings.create({
-      model: "text-embedding-3-small",
-      input: chunks,
-    });
+  return textChunks;
+}
 
-    emb.data.forEach((e, i) => {
-      if (!chunks[i]) return;
+let documentDatabase: DocumentChunk[] = [];
 
-      db.push({
-        content: chunks[i],
-        embedding: e.embedding,
-        source: file,
+async function buildDocumentDatabase() {
+  const pdfFiles = fs
+    .readdirSync(DOCS_PATH)
+    .filter((fileName) => fileName.endsWith(".pdf"));
+
+  for (const pdfFileName of pdfFiles) {
+    const fileBuffer = fs.readFileSync(path.join(DOCS_PATH, pdfFileName));
+    const extractedText = await extractPdfText(fileBuffer);
+    const textChunks = splitTextIntoChunks(extractedText);
+
+    textChunks.forEach((chunkText) => {
+      documentDatabase.push({
+        content: chunkText,
+        embedding: generateSimpleEmbedding(chunkText),
+        source: pdfFileName,
       });
     });
   }
 }
 
-app.post("/query", async (req, res) => {
+app.post("/query", async (request, response) => {
   try {
-    const question: string = req.body?.question;
+    const userQuestion: string = request.body?.question;
 
-    if (!question) {
-      return res.status(400).json({ error: "question obrigatória" });
+    if (!userQuestion) {
+      return response.status(400).json({ error: "question obrigatória" });
     }
 
-    if (!db.length) {
-      return res.status(503).json({ error: "DB vazio" });
+    if (!documentDatabase.length) {
+      return response.status(503).json({ error: "DB vazio" });
     }
 
-    const qEmb = await openai.embeddings.create({
-      model: "text-embedding-3-small",
-      input: question,
-    });
+    const queryEmbedding = generateSimpleEmbedding(userQuestion);
 
-    const queryVector = qEmb.data?.[0]?.embedding;
-
-    if (!queryVector?.length) {
-      return res.status(500).json({ error: "embedding inválido" });
-    }
-
-    const scores = db
-      .map((doc) => ({
-        ...doc,
-        score: cosine(queryVector, doc.embedding),
+    const scoredDocuments = documentDatabase
+      .map((documentChunk) => ({
+        ...documentChunk,
+        score: calculateCosineSimilarity(
+          queryEmbedding,
+          documentChunk.embedding,
+        ),
       }))
-      .sort((a, b) => b.score - a.score);
+      .sort((docA, docB) => docB.score - docA.score);
 
-    console.log(
-      scores.slice(0, 5).map((s) => ({
-        score: s.score.toFixed(4),
-        preview: s.content.slice(0, 80),
-      })),
-    );
+    const similarityThreshold = 0.22;
 
-    const THRESHOLD = 0.22;
+    const relevantDocuments = scoredDocuments
+      .slice(0, 3)
+      .filter((documentChunk) => documentChunk.score >= similarityThreshold);
 
-    const topDocs = scores.slice(0, 3).filter((d) => d.score >= THRESHOLD);
-
-    if (!topDocs.length) {
-      return res.status(404).json({
+    if (!relevantDocuments.length) {
+      return response.status(404).json({
         answer: "NÃO ENCONTRADO.",
         sources: [],
-        topScore: scores[0]?.score ?? 0,
+        topScore: scoredDocuments[0]?.score ?? 0,
       });
     }
 
-    const context = topDocs
-      .map((d) => `[FONTE: ${d.source}]\n${d.content}`)
+    const ragContext = relevantDocuments
+      .map(
+        (documentChunk) =>
+          `[FONTE: ${documentChunk.source}]\n${documentChunk.content}`,
+      )
       .join("\n\n");
 
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "system",
-          content: "Você responde apenas com base no documento fornecido.",
-        },
-        {
-          role: "user",
-          content: `Contexto:\n${context}\n\nPergunta: ${question}`,
-        },
-      ],
+    const parsedCommand = parseCommand(userQuestion);
+
+    let finalPrompt = "";
+
+    if (parsedCommand?.skill) {
+      const loadedSkill = loadSkill(parsedCommand.skill);
+
+      if (loadedSkill) {
+        finalPrompt = buildPrompt(
+          loadedSkill.content,
+          ragContext,
+          userQuestion,
+          parsedCommand.args,
+        );
+      } else {
+        const availableSkills = getAvailableSkills();
+        const skillsInfo =
+          availableSkills.length > 0
+            ? `Skills disponíveis: ${availableSkills.join(", ")}`
+            : "Nenhuma skill disponível no momento.";
+
+        finalPrompt = `A skill "${parsedCommand.skill}" não foi encontrada.
+${skillsInfo}
+
+Mesmo assim, responda baseado apenas no contexto abaixo:
+
+${ragContext}
+
+Pergunta: ${userQuestion}`;
+      }
+    } else {
+      finalPrompt = `Responda baseado apenas no contexto abaixo:
+
+${ragContext}
+
+Pergunta: ${userQuestion}`;
+    }
+
+    const claudeResponse = await anthropic.messages.create({
+      model: "claude-haiku-4-5-20251001",
+      max_tokens: 1000,
+      messages: [{ role: "user", content: finalPrompt }],
     });
 
-    return res.json({
-      answer: completion.choices?.[0]?.message?.content,
-      sources: topDocs.map((d) => d.source),
-      topScore: scores[0]?.score ?? 0,
+    const finalAnswer =
+      claudeResponse.content
+        .filter((contentBlock: any) => contentBlock.type === "text")
+        .map((contentBlock: any) => contentBlock.text)
+        .join("\n") || "";
+
+    return response.json({
+      answer: finalAnswer,
+      sources: relevantDocuments.map((documentChunk) => documentChunk.source),
+      topScore: scoredDocuments[0]?.score ?? 0,
     });
-  } catch (err) {
-    console.error(err);
-    return res.status(500).json({ error: "erro interno" });
+  } catch (error) {
+    console.error(error);
+    return response.status(500).json({ error: "erro interno" });
   }
 });
 
 app.listen(3000, async () => {
-  await buildDB();
-  console.log("RAG pronto");
+  await buildDocumentDatabase();
+  console.log("RAG com Claude + Skills pronto");
 });
